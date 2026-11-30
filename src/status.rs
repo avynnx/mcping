@@ -115,21 +115,67 @@ fn walk(value: &Value, parent: &Style, out: &mut Vec<Span>) {
     }
 }
 
+fn unstyle(c: char) -> Option<(char, bool, bool)> {
+    let code = u32::from(c);
+    match code {
+        0x1d400..=0x1d6a3 => {
+            let offset = code - 0x1d400;
+            let (bold, italic) = match offset / 52 {
+                0 | 9 => (true, false),
+                1 | 10 => (false, true),
+                2 | 11 => (true, true),
+                8 | 12 => (false, false),
+                _ => return None,
+            };
+            let index = (offset % 52) as u8;
+            let letter = if index < 26 {
+                b'A' + index
+            } else {
+                b'a' + index - 26
+            };
+            Some((char::from(letter), bold, italic))
+        }
+        0x1d7ce..=0x1d7ff => {
+            let offset = code - 0x1d7ce;
+            let bold = match offset / 10 {
+                0 | 3 => true,
+                2 | 4 => false,
+                _ => return None,
+            };
+            Some((char::from_digit(offset % 10, 10)?, bold, false))
+        }
+        _ => None,
+    }
+}
+
 fn push_legacy(text: &str, mut style: Style, out: &mut Vec<Span>, bedrock: bool) {
     let mut buf = String::new();
+    let mut buf_style = style.clone();
     let mut chars = text.chars();
     while let Some(c) = chars.next() {
         if c != '§' {
+            let (c, char_style) = match unstyle(c) {
+                Some((plain, bold, italic)) => (
+                    plain,
+                    Style {
+                        bold: style.bold || bold,
+                        italic: style.italic || italic,
+                        ..style.clone()
+                    },
+                ),
+                None => (c, style.clone()),
+            };
+            if char_style != buf_style && !buf.is_empty() {
+                out.push(Span {
+                    text: std::mem::take(&mut buf),
+                    style: buf_style.clone(),
+                });
+            }
+            buf_style = char_style;
             buf.push(c);
             continue;
         }
         let Some(code) = chars.next() else { break };
-        if !buf.is_empty() {
-            out.push(Span {
-                text: std::mem::take(&mut buf),
-                style: style.clone(),
-            });
-        }
         match code.to_ascii_lowercase() {
             'l' => style.bold = true,
             'o' => style.italic = true,
@@ -161,7 +207,10 @@ fn push_legacy(text: &str, mut style: Style, out: &mut Vec<Span>, bedrock: bool)
         }
     }
     if !buf.is_empty() {
-        out.push(Span { text: buf, style });
+        out.push(Span {
+            text: buf,
+            style: buf_style,
+        });
     }
 }
 
@@ -224,6 +273,38 @@ mod tests {
             spans
                 .iter()
                 .all(|span| span.style.color == Some((0x55, 0xff, 0x55)))
+        );
+    }
+
+    #[test]
+    fn fake_bold_letters_become_real_bold() {
+        let spans = bedrock_spans("𝗦𝘂𝗿𝘃𝗶𝘃𝗮𝗹 𝗠𝗼𝗱𝗲 ♥♡");
+        assert_eq!(plain(&spans), "Survival Mode ♥♡");
+        assert_eq!(spans[0].text, "Survival");
+        assert!(spans[0].style.bold);
+        assert!(!spans[1].style.bold);
+        assert_eq!(spans[2].text, "Mode");
+        assert!(spans[2].style.bold);
+    }
+
+    #[test]
+    fn unstyles_italic_monospace_and_digits() {
+        let spans = spans(&json!("§c𝘏𝘪 𝚖𝚌 𝟭𝟮𝟯"));
+        assert_eq!(plain(&spans), "Hi mc 123");
+        assert!(spans[0].style.italic && !spans[0].style.bold);
+        assert!(
+            spans
+                .iter()
+                .all(|span| span.style.color == Some((0xff, 0x55, 0x55)))
+        );
+        assert!(spans.last().unwrap().style.bold);
+    }
+
+    #[test]
+    fn keeps_decorative_letters() {
+        assert_eq!(
+            plain(&bedrock_spans("𝓈𝒸𝓇𝒾𝓅𝓉 𝔣𝔯𝔞𝔨 𝕕𝕠𝕦𝕓𝕝𝕖")),
+            "𝓈𝒸𝓇𝒾𝓅𝓉 𝔣𝔯𝔞𝔨 𝕕𝕠𝕦𝕓𝕝𝕖"
         );
     }
 
