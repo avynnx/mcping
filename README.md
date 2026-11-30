@@ -2,7 +2,7 @@
 
 Ping Minecraft Java and Bedrock servers from your terminal.
 
-![mcping pinging Hypixel and DonutSMP](assets/demo.svg)
+![mcping pinging Hypixel on Java and DonutSMP on Bedrock](assets/demo.svg)
 
 - Server icons and colored MOTDs, right in the terminal
 - Java and Bedrock servers
