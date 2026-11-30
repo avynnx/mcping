@@ -1,4 +1,4 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 const PALETTE: [(&str, (u8, u8, u8)); 16] = [
@@ -20,6 +20,21 @@ const PALETTE: [(&str, (u8, u8, u8)); 16] = [
     ("white", (0xff, 0xff, 0xff)),
 ];
 
+const BEDROCK_PALETTE: [(char, (u8, u8, u8)); 12] = [
+    ('g', (0xdd, 0xd6, 0x05)),
+    ('h', (0xe3, 0xd4, 0xd1)),
+    ('i', (0xce, 0xca, 0xca)),
+    ('j', (0x44, 0x3a, 0x3b)),
+    ('m', (0x97, 0x16, 0x07)),
+    ('n', (0xb4, 0x68, 0x4d)),
+    ('p', (0xde, 0xb1, 0x2d)),
+    ('q', (0x47, 0xa0, 0x36)),
+    ('s', (0x2c, 0xba, 0xa8)),
+    ('t', (0x21, 0x49, 0x7b)),
+    ('u', (0x9a, 0x5c, 0xc6)),
+    ('v', (0xeb, 0x71, 0x14)),
+];
+
 #[derive(Deserialize)]
 pub struct Status {
     pub version: Version,
@@ -29,13 +44,13 @@ pub struct Status {
     pub favicon: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 pub struct Version {
     pub name: String,
     pub protocol: i32,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 pub struct Players {
     pub max: i64,
     pub online: i64,
@@ -60,13 +75,19 @@ pub fn spans(value: &Value) -> Vec<Span> {
     out
 }
 
+pub fn bedrock_spans(text: &str) -> Vec<Span> {
+    let mut out = Vec::new();
+    push_legacy(text, Style::default(), &mut out, true);
+    out
+}
+
 pub fn plain(spans: &[Span]) -> String {
     spans.iter().map(|span| span.text.as_str()).collect()
 }
 
 fn walk(value: &Value, parent: &Style, out: &mut Vec<Span>) {
     match value {
-        Value::String(text) => push_legacy(text, parent.clone(), out),
+        Value::String(text) => push_legacy(text, parent.clone(), out, false),
         Value::Array(items) => {
             for item in items {
                 walk(item, parent, out);
@@ -84,7 +105,7 @@ fn walk(value: &Value, parent: &Style, out: &mut Vec<Span>) {
                 style.italic = italic;
             }
             if let Some(Value::String(text)) = map.get("text") {
-                push_legacy(text, style.clone(), out);
+                push_legacy(text, style.clone(), out, false);
             }
             if let Some(extra) = map.get("extra") {
                 walk(extra, &style, out);
@@ -94,7 +115,7 @@ fn walk(value: &Value, parent: &Style, out: &mut Vec<Span>) {
     }
 }
 
-fn push_legacy(text: &str, mut style: Style, out: &mut Vec<Span>) {
+fn push_legacy(text: &str, mut style: Style, out: &mut Vec<Span>, bedrock: bool) {
     let mut buf = String::new();
     let mut chars = text.chars();
     while let Some(c) = chars.next() {
@@ -114,10 +135,26 @@ fn push_legacy(text: &str, mut style: Style, out: &mut Vec<Span>) {
             'o' => style.italic = true,
             'r' => style = Style::default(),
             code => {
-                if let Some(i) = code.to_digit(16) {
-                    style = Style {
-                        color: Some(PALETTE[i as usize].1),
-                        ..Style::default()
+                let color = code
+                    .to_digit(16)
+                    .map(|i| PALETTE[i as usize].1)
+                    .or_else(|| {
+                        BEDROCK_PALETTE
+                            .iter()
+                            .find(|(c, _)| bedrock && *c == code)
+                            .map(|(_, rgb)| *rgb)
+                    });
+                if let Some(color) = color {
+                    style = if bedrock {
+                        Style {
+                            color: Some(color),
+                            ..style
+                        }
+                    } else {
+                        Style {
+                            color: Some(color),
+                            ..Style::default()
+                        }
                     };
                 }
             }
@@ -167,6 +204,27 @@ mod tests {
         assert!(spans[1].style.bold);
         assert_eq!(spans[2].style.color, Some((0x12, 0x34, 0x56)));
         assert!(!spans[2].style.bold);
+    }
+
+    #[test]
+    fn bedrock_has_extra_colors() {
+        let spans = bedrock_spans("§gGold §mRedstone §l§uAmethyst");
+        assert_eq!(plain(&spans), "Gold Redstone Amethyst");
+        assert_eq!(spans[0].style.color, Some((0xdd, 0xd6, 0x05)));
+        assert_eq!(spans[1].style.color, Some((0x97, 0x16, 0x07)));
+        assert_eq!(spans[2].style.color, Some((0x9a, 0x5c, 0xc6)));
+        assert!(spans[2].style.bold);
+    }
+
+    #[test]
+    fn java_ignores_bedrock_colors() {
+        let spans = spans(&json!("§aA §mB"));
+        assert_eq!(plain(&spans), "A B");
+        assert!(
+            spans
+                .iter()
+                .all(|span| span.style.color == Some((0x55, 0xff, 0x55)))
+        );
     }
 
     #[test]

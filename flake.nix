@@ -1,5 +1,5 @@
 {
-  description = "Ping Minecraft Java servers from your terminal";
+  description = "Ping Minecraft Java and Bedrock servers from your terminal";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
@@ -22,7 +22,7 @@
           src = self;
           cargoLock.lockFile = ./Cargo.lock;
           meta = {
-            description = "Ping Minecraft Java servers from your terminal";
+            description = "Ping Minecraft Java and Bedrock servers from your terminal";
             homepage = "https://avynnx.dev/mcping";
             license = pkgs.lib.licenses.mit;
             mainProgram = "mcping";

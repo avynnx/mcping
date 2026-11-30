@@ -1,10 +1,11 @@
 # mcping
 
-Ping Minecraft Java servers from your terminal.
+Ping Minecraft Java and Bedrock servers from your terminal.
 
 ![mcping pinging Hypixel and DonutSMP](assets/demo.svg)
 
 - Server icons and colored MOTDs, right in the terminal
+- Java and Bedrock servers
 - Pings any number of servers at once
 - Follows SRV records like the game does
 - Real latency from the ping packet, not just the TCP connect
@@ -25,12 +26,16 @@ Ping Minecraft Java servers from your terminal.
 mcping mc.hypixel.net
 mcping 2b2t.org donutsmp.net
 mcping 10.0.0.5:25570
+mcping -b geo.hivebedrock.network
+mcping -a donutsmp.net
 mcping -v play.example.net
 mcping -j mc.hypixel.net | jq '.[].latency_ms'
 ```
 
 ```
 -t, --timeout <SECS>   per-server timeout [default: 5]
+-b, --bedrock          ping Bedrock servers instead of Java
+-a, --all              ping both Java and Bedrock
 -j, --json             print JSON instead
 -n, --no-icon          don't draw the server icon
 -s, --icon-size <PX>   icon size in pixels, 2-64 [default: 16]
@@ -41,6 +46,8 @@ mcping -j mc.hypixel.net | jq '.[].latency_ms'
 ```
 
 `-v` shows the DNS lookup, connection and every packet, which helps when a server won't answer.
+
+Addresses on port 19132 or 19133 are pinged as Bedrock automatically. Bedrock servers don't send an icon, so mcping draws a bedrock block instead.
 
 ## Uninstall
 

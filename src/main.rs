@@ -1,3 +1,4 @@
+mod bedrock;
 mod icon;
 mod protocol;
 mod status;
@@ -18,9 +19,13 @@ use serde_json::{Value, json};
 use status::Status;
 
 const DEFAULT_PORT: u16 = 25565;
+const BEDROCK_PORT: u16 = 19132;
 
 #[derive(Parser)]
-#[command(version, about = "Ping Minecraft Java servers from your terminal")]
+#[command(
+    version,
+    about = "Ping Minecraft Java and Bedrock servers from your terminal"
+)]
 struct Args {
     #[arg(
         required_unless_present = "uninstall",
@@ -37,6 +42,17 @@ struct Args {
         help = "Per-server timeout"
     )]
     timeout: u64,
+
+    #[arg(short, long, help = "Ping Bedrock servers instead of Java")]
+    bedrock: bool,
+
+    #[arg(
+        short,
+        long,
+        conflicts_with = "bedrock",
+        help = "Ping both Java and Bedrock"
+    )]
+    all: bool,
 
     #[arg(short, long, help = "Print JSON instead")]
     json: bool,
@@ -61,11 +77,38 @@ struct Args {
     uninstall: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Edition {
+    Java,
+    Bedrock,
+}
+
+impl Edition {
+    fn name(self) -> &'static str {
+        match self {
+            Edition::Java => "Java",
+            Edition::Bedrock => "Bedrock",
+        }
+    }
+}
+
+enum Details {
+    Java(Status),
+    Bedrock(bedrock::Status),
+}
+
 struct Reply {
     target: String,
-    status: Status,
+    details: Details,
     raw: Value,
     latency: Duration,
+}
+
+struct Outcome {
+    server: String,
+    edition: Edition,
+    log: Vec<String>,
+    result: Result<Reply>,
 }
 
 #[tokio::main]
@@ -86,48 +129,68 @@ async fn main() -> ExitCode {
     let color =
         (forced || std::io::stdout().is_terminal()) && std::env::var_os("NO_COLOR").is_none();
     let icon_size = (color && !args.no_icon).then_some(usize::from(args.icon_size));
+    let (bedrock, all) = (args.bedrock, args.all);
 
     let tasks: Vec<_> = args
         .servers
         .into_iter()
-        .map(|server| {
-            tokio::spawn(async move {
-                let mut log = Vec::new();
-                let result = match tokio::time::timeout(timeout, query(&server, &mut log)).await {
-                    Ok(result) => result,
-                    Err(_) => Err(anyhow!(timed_out(&log))),
-                };
-                (server, log, result)
-            })
+        .flat_map(|server| {
+            editions(&server, bedrock, all)
+                .into_iter()
+                .map(move |edition| {
+                    let server = server.clone();
+                    tokio::spawn(async move {
+                        let mut log = Vec::new();
+                        let result =
+                            match tokio::time::timeout(timeout, query(&server, edition, &mut log))
+                                .await
+                            {
+                                Ok(result) => result,
+                                Err(_) => Err(anyhow!(timed_out(&log))),
+                            };
+                        Outcome {
+                            server,
+                            edition,
+                            log,
+                            result,
+                        }
+                    })
+                })
         })
         .collect();
 
-    let mut results = Vec::new();
+    let mut outcomes = Vec::new();
     for task in tasks {
         match task.await {
-            Ok(result) => results.push(result),
+            Ok(outcome) => outcomes.push(outcome),
             Err(e) => eprintln!("{e}"),
         }
     }
 
-    let failed = results.iter().any(|(_, _, result)| result.is_err());
+    let failed = outcomes.iter().any(|outcome| {
+        outcome.result.is_err()
+            && !outcomes
+                .iter()
+                .any(|other| other.server == outcome.server && other.result.is_ok())
+    });
     if args.json {
         if args.verbose {
-            for (server, log, _) in &results {
-                for step in log {
-                    eprintln!("{server}: {step}");
+            for outcome in &outcomes {
+                for step in &outcome.log {
+                    eprintln!("{}: {step}", label(outcome, all));
                 }
             }
         }
-        print_json(&results);
+        print_json(&outcomes);
     } else {
-        for (server, log, result) in &results {
+        for outcome in &outcomes {
             if args.verbose {
-                print_log(log, color);
+                print_log(&outcome.log, color);
             }
-            match result {
-                Ok(reply) => print_reply(server, reply, color, icon_size),
-                Err(e) => print_error(server, e, color),
+            let name = label(outcome, all);
+            match &outcome.result {
+                Ok(reply) => print_reply(&name, &outcome.server, reply, color, icon_size),
+                Err(e) => print_error(&name, e, color),
             }
         }
     }
@@ -139,7 +202,62 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn query(server: &str, log: &mut Vec<String>) -> Result<Reply> {
+fn editions(server: &str, bedrock: bool, all: bool) -> Vec<Edition> {
+    if all {
+        vec![Edition::Java, Edition::Bedrock]
+    } else if bedrock || matches!(split_address(server), Ok((_, Some(19132 | 19133)))) {
+        vec![Edition::Bedrock]
+    } else {
+        vec![Edition::Java]
+    }
+}
+
+fn label(outcome: &Outcome, all: bool) -> String {
+    if all {
+        format!("{} ({})", outcome.server, outcome.edition.name())
+    } else {
+        outcome.server.clone()
+    }
+}
+
+async fn query(server: &str, edition: Edition, log: &mut Vec<String>) -> Result<Reply> {
+    match edition {
+        Edition::Java => query_java(server, log).await,
+        Edition::Bedrock => query_bedrock(server, log).await,
+    }
+}
+
+async fn resolve(target: &str, port: u16, log: &mut Vec<String>) -> Result<Vec<SocketAddr>> {
+    let started = Instant::now();
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((target, port))
+        .await
+        .with_context(|| format!("couldn't resolve {target}"))?
+        .collect();
+    if target.parse::<IpAddr>().is_err() {
+        let ips: Vec<String> = addrs.iter().map(|addr| addr.ip().to_string()).collect();
+        log.push(format!(
+            "resolved {target} -> {} ({} ms)",
+            protocol::short_list(&ips),
+            started.elapsed().as_millis()
+        ));
+    }
+    Ok(addrs)
+}
+
+async fn query_bedrock(server: &str, log: &mut Vec<String>) -> Result<Reply> {
+    let (host, port) = split_address(server)?;
+    let port = port.unwrap_or(BEDROCK_PORT);
+    let addrs = resolve(host, port, log).await?;
+    let pong = bedrock::ping(&addrs, log).await?;
+    Ok(Reply {
+        target: format!("{host}:{port}"),
+        raw: serde_json::to_value(&pong.status)?,
+        details: Details::Bedrock(pong.status),
+        latency: pong.latency,
+    })
+}
+
+async fn query_java(server: &str, log: &mut Vec<String>) -> Result<Reply> {
     let (host, port) = split_address(server)?;
     let (target, target_port) = match port {
         Some(port) => (host.to_string(), port),
@@ -166,20 +284,7 @@ async fn query(server: &str, log: &mut Vec<String>) -> Result<Reply> {
         }
     };
 
-    let started = Instant::now();
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((target.as_str(), target_port))
-        .await
-        .with_context(|| format!("couldn't resolve {target}"))?
-        .collect();
-    if target.parse::<IpAddr>().is_err() {
-        let ips: Vec<String> = addrs.iter().map(|addr| addr.ip().to_string()).collect();
-        log.push(format!(
-            "resolved {target} -> {} ({} ms)",
-            protocol::short_list(&ips),
-            started.elapsed().as_millis()
-        ));
-    }
-
+    let addrs = resolve(&target, target_port, log).await?;
     let pong = protocol::ping(&addrs, host, target_port, log).await?;
     let mut raw: Value = serde_json::from_str(&pong.json).context("server sent invalid JSON")?;
     if let Some(players) = raw.get_mut("players").and_then(Value::as_object_mut) {
@@ -189,7 +294,7 @@ async fn query(server: &str, log: &mut Vec<String>) -> Result<Reply> {
 
     Ok(Reply {
         target: format!("{target}:{target_port}"),
-        status,
+        details: Details::Java(status),
         raw,
         latency: pong.latency,
     })
@@ -329,7 +434,50 @@ fn thousands(n: i64) -> String {
     if n < 0 { format!("-{out}") } else { out }
 }
 
-fn print_reply(server: &str, reply: &Reply, color: bool, icon_size: Option<usize>) {
+fn info(details: &Details) -> String {
+    match details {
+        Details::Java(status) => {
+            let version = &status.version;
+            let version = format!(
+                "{} (protocol {})",
+                status::plain(&status::spans(&Value::String(version.name.clone()))).trim(),
+                version.protocol
+            );
+            match &status.players {
+                Some(players) => format!(
+                    "{}/{} players · {version}",
+                    thousands(players.online),
+                    thousands(players.max)
+                ),
+                None => version,
+            }
+        }
+        Details::Bedrock(status) => {
+            let protocol = status.version.protocol;
+            let version = match status::plain(&status::bedrock_spans(&status.version.name)).trim() {
+                "" => format!("Bedrock (protocol {protocol})"),
+                name => format!("Bedrock {name} (protocol {protocol})"),
+            };
+            let mut parts = vec![
+                format!(
+                    "{}/{} players",
+                    thousands(status.players.online),
+                    thousands(status.players.max)
+                ),
+                version,
+            ];
+            if !status.game_mode.is_empty() {
+                parts.push(status.game_mode.clone());
+            }
+            if status.education {
+                parts.push("Education".to_string());
+            }
+            parts.join(" · ")
+        }
+    }
+}
+
+fn print_reply(name: &str, server: &str, reply: &Reply, color: bool, icon_size: Option<usize>) {
     let ms = reply.latency.as_millis();
     let latency = format!("{ms} ms");
     let target = if reply.target.starts_with(server) {
@@ -348,32 +496,25 @@ fn print_reply(server: &str, reply: &Reply, color: bool, icon_size: Option<usize
         lines.push(format!(
             "{} {}{}  {}",
             "●".green(),
-            server.bold(),
+            name.bold(),
             target.dimmed(),
             latency.style(latency_style)
         ));
     } else {
-        lines.push(format!("● {server}{target}  {latency}"));
+        lines.push(format!("● {name}{target}  {latency}"));
     }
 
-    for line in motd_lines(&status::spans(&reply.status.description), color) {
+    let motd = match &reply.details {
+        Details::Java(status) => status::spans(&status.description),
+        Details::Bedrock(status) => {
+            status::bedrock_spans(&format!("{}\n{}", status.motd, status.level_name))
+        }
+    };
+    for line in motd_lines(&motd, color) {
         lines.push(format!("  {line}"));
     }
 
-    let version = &reply.status.version;
-    let version = format!(
-        "{} (protocol {})",
-        status::plain(&status::spans(&Value::String(version.name.clone()))).trim(),
-        version.protocol
-    );
-    let info = match &reply.status.players {
-        Some(players) => format!(
-            "{}/{} players · {version}",
-            thousands(players.online),
-            thousands(players.max)
-        ),
-        None => version,
-    };
+    let info = info(&reply.details);
     if color {
         lines.push(format!("  {}", info.dimmed()));
     } else {
@@ -381,7 +522,10 @@ fn print_reply(server: &str, reply: &Reply, color: bool, icon_size: Option<usize
     }
 
     let icon = icon_size.and_then(|size| {
-        let image = icon::decode(reply.status.favicon.as_deref()?)?;
+        let image = match &reply.details {
+            Details::Java(status) => icon::decode(status.favicon.as_deref()?)?,
+            Details::Bedrock(_) => icon::bedrock(),
+        };
         Some((image.render(size), size))
     });
     match icon {
@@ -419,22 +563,27 @@ fn print_error(server: &str, error: &anyhow::Error, color: bool) {
     }
 }
 
-fn print_json(results: &[(String, Vec<String>, Result<Reply>)]) {
-    let out: Vec<Value> = results
+fn print_json(outcomes: &[Outcome]) {
+    let out: Vec<Value> = outcomes
         .iter()
-        .map(|(server, _, result)| match result {
-            Ok(reply) => json!({
-                "server": server,
-                "online": true,
-                "address": reply.target,
-                "latency_ms": reply.latency.as_millis() as u64,
-                "status": reply.raw,
-            }),
-            Err(e) => json!({
-                "server": server,
-                "online": false,
-                "error": describe(e),
-            }),
+        .map(|outcome| {
+            let edition = outcome.edition.name().to_lowercase();
+            match &outcome.result {
+                Ok(reply) => json!({
+                    "server": outcome.server,
+                    "edition": edition,
+                    "online": true,
+                    "address": reply.target,
+                    "latency_ms": reply.latency.as_millis() as u64,
+                    "status": reply.raw,
+                }),
+                Err(e) => json!({
+                    "server": outcome.server,
+                    "edition": edition,
+                    "online": false,
+                    "error": describe(e),
+                }),
+            }
         })
         .collect();
     println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
@@ -442,8 +591,27 @@ fn print_json(results: &[(String, Vec<String>, Result<Reply>)]) {
 
 #[cfg(test)]
 mod tests {
-    use super::{motd_lines, split_address, status, thousands, timed_out};
+    use super::{Edition, editions, motd_lines, split_address, status, thousands, timed_out};
     use serde_json::json;
+
+    #[test]
+    fn picks_editions() {
+        assert_eq!(editions("mc.hypixel.net", false, false), [Edition::Java]);
+        assert_eq!(
+            editions("geo.hivebedrock.network", true, false),
+            [Edition::Bedrock]
+        );
+        assert_eq!(
+            editions("mco.cubecraft.net:19132", false, false),
+            [Edition::Bedrock]
+        );
+        assert_eq!(editions("[::1]:19133", false, false), [Edition::Bedrock]);
+        assert_eq!(editions("1.2.3.4:25565", false, false), [Edition::Java]);
+        assert_eq!(
+            editions("play.example.net", false, true),
+            [Edition::Java, Edition::Bedrock]
+        );
+    }
 
     #[test]
     fn motd_drops_centering_whitespace() {

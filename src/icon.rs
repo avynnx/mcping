@@ -4,10 +4,49 @@ use png::{ColorType, Decoder, Transformations};
 
 type Rgba = [u8; 4];
 
+const BEDROCK: [&str; 16] = [
+    "1223100132241011",
+    "0132214321131200",
+    "1241023210024321",
+    "2310134100112420",
+    "4210233211034211",
+    "3101022340123100",
+    "1012101432210021",
+    "0124320121032143",
+    "1243410010241322",
+    "2331201234130211",
+    "1210023421001240",
+    "0112134310123341",
+    "2341121001343210",
+    "3420012112430011",
+    "2310124421321102",
+    "1201343210210123",
+];
+
+const BEDROCK_SHADES: [Rgba; 5] = [
+    [0x1c, 0x1c, 0x1c, 0xff],
+    [0x2f, 0x2f, 0x2f, 0xff],
+    [0x48, 0x48, 0x48, 0xff],
+    [0x5f, 0x5f, 0x5f, 0xff],
+    [0x85, 0x85, 0x85, 0xff],
+];
+
 pub struct Image {
     width: usize,
     height: usize,
     pixels: Vec<Rgba>,
+}
+
+pub fn bedrock() -> Image {
+    let pixels = BEDROCK
+        .iter()
+        .flat_map(|row| row.bytes().map(|b| BEDROCK_SHADES[usize::from(b - b'0')]))
+        .collect();
+    Image {
+        width: 16,
+        height: 16,
+        pixels,
+    }
 }
 
 pub fn decode(favicon: &str) -> Option<Image> {
@@ -169,6 +208,14 @@ mod tests {
             lines[0],
             "\x1b[38;2;10;20;30;48;2;40;50;60m▀\x1b[0;38;2;70;80;90m▄\x1b[0m"
         );
+    }
+
+    #[test]
+    fn bedrock_badge_is_a_full_square() {
+        let image = bedrock();
+        assert_eq!(image.pixels.len(), 16 * 16);
+        assert!(image.pixels.iter().all(|p| p[3] == 0xff));
+        assert_eq!(image.render(16).len(), 8);
     }
 
     #[test]
