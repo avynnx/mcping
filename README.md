@@ -47,7 +47,11 @@ mcping -j mc.hypixel.net | jq '.[].latency_ms'
 
 `-v` shows the DNS lookup, connection and every packet, which helps when a server won't answer.
 
-Addresses on port 19132 or 19133 are pinged as Bedrock automatically. Bedrock servers don't send an icon, so mcping draws a bedrock block instead.
+Addresses on port 19132 or 19133 are pinged as Bedrock automatically. With `-a`, a port you type is used for the edition it belongs to, and the other edition uses its default port. Bedrock servers don't send an icon, so mcping draws a bedrock block instead.
+
+## Tab completion
+
+The install scripts and Nix set up tab completion for bash, zsh, fish and PowerShell, so `mcping --b` + Tab finishes to `--bedrock`. With Cargo, copy the script for your shell from [`completions/`](completions) yourself.
 
 ## Uninstall
 

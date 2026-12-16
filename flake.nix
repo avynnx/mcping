@@ -21,6 +21,13 @@
           version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version;
           src = self;
           cargoLock.lockFile = ./Cargo.lock;
+          nativeBuildInputs = [ pkgs.installShellFiles ];
+          postInstall = ''
+            installShellCompletion --cmd mcping \
+              --bash completions/mcping.bash \
+              --fish completions/mcping.fish \
+              --zsh completions/_mcping
+          '';
           meta = {
             description = "Ping Minecraft Java and Bedrock servers from your terminal";
             homepage = "https://avynnx.dev/mcping";

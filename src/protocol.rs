@@ -7,6 +7,7 @@ use tokio::net::TcpStream;
 use tokio::task::JoinSet;
 
 const MAX_STATUS_LEN: i32 = 1 << 20;
+const PONG_WAIT: Duration = Duration::from_secs(1);
 const NOT_MINECRAFT: &str = "doesn't look like a Minecraft server";
 
 pub struct Pong {
@@ -141,8 +142,14 @@ pub async fn ping(
     let sent = Instant::now();
     stream.write_all(&ping).await?;
     log.push(format!("sent ping ({} bytes)", ping.len()));
-    let latency = match expect_packet(&mut stream, 0x01).await {
-        Ok(()) if stream.read_i64().await.ok() == Some(payload) => {
+    // Some servers never answer the ping, so don't let that throw away the status we already have.
+    let pong = tokio::time::timeout(PONG_WAIT, async {
+        expect_packet(&mut stream, 0x01).await?;
+        Ok::<_, anyhow::Error>(stream.read_i64().await?)
+    })
+    .await;
+    let latency = match pong {
+        Ok(Ok(echo)) if echo == payload => {
             log.push(format!("got pong ({} ms)", sent.elapsed().as_millis()));
             sent.elapsed()
         }

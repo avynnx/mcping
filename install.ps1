@@ -34,11 +34,32 @@
         Expand-Archive "$tmp\$archive" -DestinationPath $tmp -Force
         New-Item -ItemType Directory -Path $dir -Force | Out-Null
         Copy-Item "$tmp\mcping.exe" "$dir\mcping.exe" -Force
+        if (Test-Path "$tmp\completions\mcping.ps1") {
+            Copy-Item "$tmp\completions\mcping.ps1" "$dir\mcping-completions.ps1" -Force
+        }
     } finally {
         Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
     }
 
     Write-Host "installed mcping to $dir\mcping.exe"
+
+    # Tab completion: load the script from the PowerShell profile (older releases don't ship it)
+    $completions = "$dir\mcping-completions.ps1"
+    if ((Test-Path $completions) -and ((Get-ExecutionPolicy) -in 'Restricted', 'AllSigned')) {
+        # A profile can't load there, and creating one would print an error in every new window
+        Write-Host 'for tab completion, allow scripts with: Set-ExecutionPolicy -Scope CurrentUser RemoteSigned'
+        Write-Host 'then run this installer again'
+    } elseif (Test-Path $completions) {
+        $quoted = $completions.Replace("'", "''")
+        $line = "if (Test-Path '$quoted') { . '$quoted' }"
+        if (-not (Test-Path $PROFILE)) {
+            New-Item -ItemType File -Path $PROFILE -Force | Out-Null
+        }
+        if (-not (Select-String -Path $PROFILE -SimpleMatch $quoted -Quiet)) {
+            Add-Content -Path $PROFILE -Value "`n# mcping tab completion`n$line"
+        }
+        Write-Host 'tab completion set up for PowerShell (open a new terminal)'
+    }
 
     $path = [Environment]::GetEnvironmentVariable('Path', 'User')
     if (($path -split ';') -notcontains $dir) {

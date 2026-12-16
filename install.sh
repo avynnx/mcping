@@ -53,6 +53,42 @@ verify() {
     [ "$actual" = "$expected" ] || die "checksum mismatch, download may be corrupted"
 }
 
+# Set up tab completion for every shell that's installed. Older releases don't ship the scripts.
+install_completions() {
+    src="$1/completions"
+    [ -d "$src" ] || return 0
+    data="${XDG_DATA_HOME:-$HOME/.local/share}"
+    config="${XDG_CONFIG_HOME:-$HOME/.config}"
+    shells=""
+
+    if command -v bash >/dev/null 2>&1; then
+        mkdir -p "$data/bash-completion/completions"
+        cp "$src/mcping.bash" "$data/bash-completion/completions/$BIN"
+        shells="$shells bash"
+    fi
+
+    if command -v fish >/dev/null 2>&1; then
+        mkdir -p "$config/fish/completions"
+        cp "$src/mcping.fish" "$config/fish/completions/$BIN.fish"
+        shells="$shells fish"
+    fi
+
+    zshrc="${ZDOTDIR:-$HOME}/.zshrc"
+    if command -v zsh >/dev/null 2>&1 && { [ "${SHELL##*/}" = zsh ] || [ -f "$zshrc" ]; }; then
+        file="$data/zsh/site-functions/_$BIN"
+        mkdir -p "${file%/*}"
+        cp "$src/_mcping" "$file"
+        # zsh only looks in folders listed in its fpath, so load it from .zshrc instead
+        if ! grep -qs "$file" "$zshrc"; then
+            printf '\n# mcping tab completion\n[ -f "%s" ] && (( $+functions[compdef] )) && source "%s"\n' \
+                "$file" "$file" >> "$zshrc"
+        fi
+        shells="$shells zsh"
+    fi
+
+    [ -z "$shells" ] || say "tab completion set up for:$shells (open a new terminal)"
+}
+
 main() {
     target=$(detect_target)
     version="${MCPING_VERSION:-latest}"
@@ -79,6 +115,7 @@ main() {
     chmod +x "$dir/$BIN"
 
     say "installed $BIN to $dir/$BIN"
+    install_completions "$tmp"
 
     case ":$PATH:" in
         *":$dir:"*)

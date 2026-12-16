@@ -39,6 +39,7 @@ struct Args {
         long,
         default_value_t = 5,
         value_name = "SECS",
+        value_parser = clap::value_parser!(u64).range(1..=600),
         help = "Per-server timeout"
     )]
     timeout: u64,
@@ -99,6 +100,7 @@ enum Details {
 
 struct Reply {
     target: String,
+    redirected: bool,
     details: Details,
     raw: Value,
     latency: Duration,
@@ -141,13 +143,15 @@ async fn main() -> ExitCode {
                     let server = server.clone();
                     tokio::spawn(async move {
                         let mut log = Vec::new();
-                        let result =
-                            match tokio::time::timeout(timeout, query(&server, edition, &mut log))
-                                .await
-                            {
-                                Ok(result) => result,
-                                Err(_) => Err(anyhow!(timed_out(&log))),
-                            };
+                        let result = match tokio::time::timeout(
+                            timeout,
+                            query(&server, edition, all, &mut log),
+                        )
+                        .await
+                        {
+                            Ok(result) => result,
+                            Err(_) => Err(anyhow!(timed_out(&log))),
+                        };
                         Outcome {
                             server,
                             edition,
@@ -189,7 +193,7 @@ async fn main() -> ExitCode {
             }
             let name = label(outcome, all);
             match &outcome.result {
-                Ok(reply) => print_reply(&name, &outcome.server, reply, color, icon_size),
+                Ok(reply) => print_reply(&name, reply, color, icon_size),
                 Err(e) => print_error(&name, e, color),
             }
         }
@@ -205,7 +209,7 @@ async fn main() -> ExitCode {
 fn editions(server: &str, bedrock: bool, all: bool) -> Vec<Edition> {
     if all {
         vec![Edition::Java, Edition::Bedrock]
-    } else if bedrock || matches!(split_address(server), Ok((_, Some(19132 | 19133)))) {
+    } else if bedrock || matches!(split_address(server), Ok((_, Some(p))) if is_bedrock_port(p)) {
         vec![Edition::Bedrock]
     } else {
         vec![Edition::Java]
@@ -220,10 +224,33 @@ fn label(outcome: &Outcome, all: bool) -> String {
     }
 }
 
-async fn query(server: &str, edition: Edition, log: &mut Vec<String>) -> Result<Reply> {
+async fn query(server: &str, edition: Edition, all: bool, log: &mut Vec<String>) -> Result<Reply> {
     match edition {
-        Edition::Java => query_java(server, log).await,
-        Edition::Bedrock => query_bedrock(server, log).await,
+        Edition::Java => query_java(server, all, log).await,
+        Edition::Bedrock => query_bedrock(server, all, log).await,
+    }
+}
+
+fn is_bedrock_port(port: u16) -> bool {
+    matches!(port, 19132 | 19133)
+}
+
+/// With -a, a typed port belongs to the edition it looks like: 19132/19133 to Bedrock, anything
+/// else to Java. The other edition falls back to its own default.
+fn port_for(edition: Edition, port: Option<u16>, all: bool) -> Option<u16> {
+    let port = port?;
+    if !all || is_bedrock_port(port) == (edition == Edition::Bedrock) {
+        Some(port)
+    } else {
+        None
+    }
+}
+
+fn host_port(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
     }
 }
 
@@ -244,21 +271,23 @@ async fn resolve(target: &str, port: u16, log: &mut Vec<String>) -> Result<Vec<S
     Ok(addrs)
 }
 
-async fn query_bedrock(server: &str, log: &mut Vec<String>) -> Result<Reply> {
+async fn query_bedrock(server: &str, all: bool, log: &mut Vec<String>) -> Result<Reply> {
     let (host, port) = split_address(server)?;
-    let port = port.unwrap_or(BEDROCK_PORT);
+    let port = port_for(Edition::Bedrock, port, all).unwrap_or(BEDROCK_PORT);
     let addrs = resolve(host, port, log).await?;
     let pong = bedrock::ping(&addrs, log).await?;
     Ok(Reply {
-        target: format!("{host}:{port}"),
+        target: host_port(host, port),
+        redirected: false,
         raw: serde_json::to_value(&pong.status)?,
         details: Details::Bedrock(pong.status),
         latency: pong.latency,
     })
 }
 
-async fn query_java(server: &str, log: &mut Vec<String>) -> Result<Reply> {
+async fn query_java(server: &str, all: bool, log: &mut Vec<String>) -> Result<Reply> {
     let (host, port) = split_address(server)?;
+    let port = port_for(Edition::Java, port, all);
     let (target, target_port) = match port {
         Some(port) => (host.to_string(), port),
         None if host.parse::<IpAddr>().is_ok() || host == "localhost" => {
@@ -292,8 +321,11 @@ async fn query_java(server: &str, log: &mut Vec<String>) -> Result<Reply> {
     }
     let status = serde_json::from_value(raw.clone()).context("server sent an unexpected status")?;
 
+    let redirected =
+        !(target.eq_ignore_ascii_case(host) && (port.is_some() || target_port == DEFAULT_PORT));
     Ok(Reply {
-        target: format!("{target}:{target_port}"),
+        target: host_port(&target, target_port),
+        redirected,
         details: Details::Java(status),
         raw,
         latency: pong.latency,
@@ -303,10 +335,19 @@ async fn query_java(server: &str, log: &mut Vec<String>) -> Result<Reply> {
 fn split_address(server: &str) -> Result<(&str, Option<u16>)> {
     let (host, port) = if let Some(rest) = server.strip_prefix('[') {
         let (host, rest) = rest.split_once(']').context("missing ']' in address")?;
-        (host, rest.strip_prefix(':'))
+        match rest {
+            "" => (host, None),
+            _ => match rest.strip_prefix(':') {
+                Some(port) => (host, Some(port)),
+                None => bail!("unexpected {rest:?} after ']'"),
+            },
+        }
     } else {
         match server.rsplit_once(':') {
             Some((host, port)) if !host.contains(':') => (host, Some(port)),
+            Some(_) if server.parse::<std::net::Ipv6Addr>().is_err() => {
+                bail!("put IPv6 addresses in brackets, like [::1]:25565")
+            }
             _ => (server, None),
         }
     };
@@ -360,11 +401,19 @@ async fn resolve_srv(host: &str) -> Option<(String, u16)> {
             RData::SRV(srv) => Some(srv),
             _ => None,
         })
-        .min_by_key(|srv| srv.priority)
         .map(|srv| {
             let target = srv.target.to_utf8();
-            (target.trim_end_matches('.').to_string(), srv.port)
+            let target = target.trim_end_matches('.').to_string();
+            (
+                srv.priority,
+                std::cmp::Reverse(srv.weight),
+                target,
+                srv.port,
+            )
         })
+        .filter(|(_, _, target, _)| !target.is_empty())
+        .min()
+        .map(|(_, _, target, port)| (target, port))
 }
 
 fn styled(text: &str, style: &status::Style) -> String {
@@ -437,20 +486,19 @@ fn thousands(n: i64) -> String {
 fn info(details: &Details) -> String {
     match details {
         Details::Java(status) => {
-            let version = &status.version;
-            let version = format!(
-                "{} (protocol {})",
-                status::plain(&status::spans(&Value::String(version.name.clone()))).trim(),
-                version.protocol
-            );
-            match &status.players {
-                Some(players) => format!(
-                    "{}/{} players · {version}",
+            let mut parts = Vec::new();
+            if let Some(players) = &status.players {
+                parts.push(format!(
+                    "{}/{} players",
                     thousands(players.online),
                     thousands(players.max)
-                ),
-                None => version,
+                ));
             }
+            if let Some(version) = &status.version {
+                let name = status::plain(&status::spans(&Value::String(version.name.clone())));
+                parts.push(format!("{} (protocol {})", name.trim(), version.protocol));
+            }
+            parts.join(" · ")
         }
         Details::Bedrock(status) => {
             let protocol = status.version.protocol;
@@ -477,13 +525,13 @@ fn info(details: &Details) -> String {
     }
 }
 
-fn print_reply(name: &str, server: &str, reply: &Reply, color: bool, icon_size: Option<usize>) {
+fn print_reply(name: &str, reply: &Reply, color: bool, icon_size: Option<usize>) {
     let ms = reply.latency.as_millis();
     let latency = format!("{ms} ms");
-    let target = if reply.target.starts_with(server) {
-        String::new()
-    } else {
+    let target = if reply.redirected {
         format!(" → {}", reply.target)
+    } else {
+        String::new()
     };
 
     let mut lines = Vec::new();
@@ -515,10 +563,12 @@ fn print_reply(name: &str, server: &str, reply: &Reply, color: bool, icon_size: 
     }
 
     let info = info(&reply.details);
-    if color {
-        lines.push(format!("  {}", info.dimmed()));
-    } else {
-        lines.push(format!("  {info}"));
+    if !info.is_empty() {
+        lines.push(if color {
+            format!("  {}", info.dimmed())
+        } else {
+            format!("  {info}")
+        });
     }
 
     let icon = icon_size.and_then(|size| {
@@ -591,8 +641,46 @@ fn print_json(outcomes: &[Outcome]) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Edition, editions, motd_lines, split_address, status, thousands, timed_out};
+    use super::{
+        Args, Edition, editions, host_port, motd_lines, port_for, split_address, status, thousands,
+        timed_out,
+    };
     use serde_json::json;
+
+    #[test]
+    fn cli_is_valid() {
+        use clap::CommandFactory;
+        Args::command().debug_assert();
+    }
+
+    /// The installers ship the scripts in `completions/`. After changing the options, run
+    /// `UPDATE_COMPLETIONS=1 cargo test` to regenerate them.
+    #[test]
+    fn completion_scripts_are_up_to_date() {
+        use clap::CommandFactory;
+        use clap_complete::Shell;
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("completions");
+        let update = std::env::var_os("UPDATE_COMPLETIONS").is_some();
+        for (shell, file) in [
+            (Shell::Bash, "mcping.bash"),
+            (Shell::Zsh, "_mcping"),
+            (Shell::Fish, "mcping.fish"),
+            (Shell::PowerShell, "mcping.ps1"),
+        ] {
+            let mut script = Vec::new();
+            clap_complete::generate(shell, &mut Args::command(), "mcping", &mut script);
+            let path = dir.join(file);
+            if update {
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(&path, &script).unwrap();
+            }
+            let saved = std::fs::read(&path).unwrap_or_default();
+            assert!(
+                saved == script,
+                "completions/{file} is out of date, run: UPDATE_COMPLETIONS=1 cargo test"
+            );
+        }
+    }
 
     #[test]
     fn picks_editions() {
@@ -653,6 +741,28 @@ mod tests {
         assert_eq!(error("host:99999"), "invalid port 99999");
         assert_eq!(error("host:abc"), "invalid port abc");
         assert_eq!(error("[::1]:0"), "invalid port 0");
+        assert_eq!(error("[::1]junk"), "unexpected \"junk\" after ']'");
+        assert_eq!(
+            error("2001:db8::1:25565"),
+            "put IPv6 addresses in brackets, like [::1]:25565"
+        );
+    }
+
+    #[test]
+    fn brackets_ipv6_in_output() {
+        assert_eq!(host_port("::1", 25565), "[::1]:25565");
+        assert_eq!(host_port("1.2.3.4", 25565), "1.2.3.4:25565");
+        assert_eq!(host_port("mc.hypixel.net", 25565), "mc.hypixel.net:25565");
+    }
+
+    #[test]
+    fn all_gives_a_typed_port_to_the_matching_edition() {
+        assert_eq!(port_for(Edition::Java, Some(25570), true), Some(25570));
+        assert_eq!(port_for(Edition::Bedrock, Some(25570), true), None);
+        assert_eq!(port_for(Edition::Java, Some(19132), true), None);
+        assert_eq!(port_for(Edition::Bedrock, Some(19132), true), Some(19132));
+        assert_eq!(port_for(Edition::Bedrock, Some(25570), false), Some(25570));
+        assert_eq!(port_for(Edition::Java, None, true), None);
     }
 
     #[test]

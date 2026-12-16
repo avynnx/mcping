@@ -37,20 +37,22 @@ const BEDROCK_PALETTE: [(char, (u8, u8, u8)); 12] = [
 
 #[derive(Deserialize)]
 pub struct Status {
-    pub version: Version,
+    pub version: Option<Version>,
     pub players: Option<Players>,
     #[serde(default)]
     pub description: Value,
     pub favicon: Option<String>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default)]
 pub struct Version {
     pub name: String,
     pub protocol: i32,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default)]
 pub struct Players {
     pub max: i64,
     pub online: i64,
@@ -216,6 +218,9 @@ fn push_legacy(text: &str, mut style: Style, out: &mut Vec<Span>, bedrock: bool)
 
 fn parse_color(color: &str) -> Option<(u8, u8, u8)> {
     if let Some(hex) = color.strip_prefix('#') {
+        if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
         let rgb = u32::from_str_radix(hex, 16).ok()?;
         return Some(((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8));
     }
@@ -306,6 +311,24 @@ mod tests {
             plain(&bedrock_spans("𝓈𝒸𝓇𝒾𝓅𝓉 𝔣𝔯𝔞𝔨 𝕕𝕠𝕦𝕓𝕝𝕖")),
             "𝓈𝒸𝓇𝒾𝓅𝓉 𝔣𝔯𝔞𝔨 𝕕𝕠𝕦𝕓𝕝𝕖"
         );
+    }
+
+    #[test]
+    fn hex_colors_need_six_digits() {
+        assert_eq!(parse_color("#123456"), Some((0x12, 0x34, 0x56)));
+        assert_eq!(parse_color("#fff"), None);
+        assert_eq!(parse_color("#1234567"), None);
+        assert_eq!(parse_color("#+12345"), None);
+    }
+
+    #[test]
+    fn parses_status_without_version() {
+        let status: Status =
+            serde_json::from_value(json!({ "players": { "online": 3 }, "description": "hi" }))
+                .unwrap();
+        assert!(status.version.is_none());
+        let players = status.players.unwrap();
+        assert_eq!((players.online, players.max), (3, 0));
     }
 
     #[test]
